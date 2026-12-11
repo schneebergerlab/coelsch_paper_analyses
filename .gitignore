@@ -1,0 +1,10 @@
+.ipynb_checkpoints/
+__pycache__/
+.snakemake*/
+*.bam
+*.bai
+*.fastq.gz
+*.json
+*.pkl
+*.npz
+figures/

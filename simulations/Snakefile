@@ -1,0 +1,221 @@
+"""Simulations of crossover detection.
+
+Backcross ground-truth haplotypes are put onto the informative-fragment profiles of high-quality nuclei of each
+library (snco sim), then cleaned, predicted and scored against the truth (scripts/evaluate_sim.py).
+
+Runs:
+  base             all ten wild-type libraries
+  depth<N>         barcodes thinned to N informative fragments; skipped for a library if too few barcodes reach N
+  bin*, seg*, term*, cm*, hl*, bg_toggle, nonorm
+                   one setting changed at a time, SWEEP_DATASETS only
+  dbl              with synthetic doublets
+  diversity panel  the pooled F1 panel
+
+Set the paths below, link the ground truth into this folder, then
+  snakemake --use-conda --profile slurm -n
+"""
+import re
+
+COELSCH = '/path/to/coelsch_paper'   # folder with the tech_paper_* runs
+GROUND_TRUTH = 'col0xler.ground_truth.pred.json'   # backcross ground truth, linked into this folder
+
+# prefix: of <prefix>.markers_init.json and <prefix>.pred.json
+# clean_bg: background cleaning, RNA libraries only
+# cb_regex: splits the two Takara libraries, which were one pipeline run
+DATASETS = {
+    'col0xler6495A_atac':   dict(prefix=f'{COELSCH}/tech_paper_atac_6495/results/haplotypes/col0xler', clean_bg=False),
+    'col0xler6529_atac':    dict(prefix=f'{COELSCH}/tech_paper_atac_6529/results/haplotypes/col0xler', clean_bg=False),
+    'col0xler8024_atac1':   dict(prefix=f'{COELSCH}/tech_paper_atac_8024_ATAC1/results/haplotypes/col0xler', clean_bg=False),
+    'col0xler8024_atac2':   dict(prefix=f'{COELSCH}/tech_paper_atac_8024_ATAC2/results/haplotypes/col0xler', clean_bg=False),
+    'col0xler7068_10x_rna': dict(prefix=f'{COELSCH}/tech_paper_rna_7068_6884A/results/haplotypes/col0xler7068', clean_bg=True),
+    'col0xler8024_rna1':    dict(prefix=f'{COELSCH}/tech_paper_rna_8024_RNA1/results/haplotypes/col0xler', clean_bg=True),
+    'col0xler8024_rna2':    dict(prefix=f'{COELSCH}/tech_paper_rna_8024_RNA2/results/haplotypes/col0xler', clean_bg=True),
+    'col0xler6884A_bd_rna': dict(prefix=f'{COELSCH}/tech_paper_rna_7068_6884A/results/haplotypes/col0xler6884A', clean_bg=True),
+    'col0xler_takara_lib1': dict(prefix=f'{COELSCH}/tech_paper_takara/results/haplotypes/col0xler', clean_bg=False,
+                                 cb_regex=r'^\d+$'),
+    'col0xler_takara_lib2': dict(prefix=f'{COELSCH}/tech_paper_takara/results/haplotypes/col0xler', clean_bg=False,
+                                 cb_regex=r'_'),
+}
+
+# diversity panel; leave the prefix empty to skip it
+DIVERSITY = dict(prefix='/path/to/col0cvi0x20_rna/results/haplotypes/col0cvi0x20', clean_bg=True, clean_extra='--clean-by-genotype', nsim_per_sample=50)
+if DIVERSITY['prefix']:
+    DATASETS['diversity_panel'] = DIVERSITY
+
+SIM = dict(nsim_per_sample=20, min_markers=300, doublet_fraction=0.25, seed=101)
+TEMPLATE_MAX_ARTEFACT_PROB = 0.5   # templates: high-quality nuclei only
+
+# snco predict defaults. NB: the libraries themselves were run with a 50 kb terminal segment (term50k here).
+PREDICT = dict(segment_size=1_000_000, terminal_segment_size=250_000, cm_per_mb=4.5, interference_half_life=5_000)
+BIN_SIZE = 25_000
+PREDICT_EXTRA = ''   # extra `snco predict` arguments for all runs
+
+DEPTHS = [250, 500, 1000, 2000]
+MIN_BARCODES_AT_DEPTH = 100   # min. simulated barcodes that must reach a depth
+RUNS = {
+    'base': {},
+    **{f'depth{d}': dict(depth=d) for d in DEPTHS},
+    'bin50k': dict(rebin=2),
+    'bin100k': dict(rebin=4),
+    'seg500k': dict(predict=dict(segment_size=500_000)),
+    'seg2M': dict(predict=dict(segment_size=2_000_000)),
+    'term50k': dict(predict=dict(terminal_segment_size=50_000)),
+    'term500k': dict(predict=dict(terminal_segment_size=500_000)),
+    'cm2.25': dict(predict=dict(cm_per_mb=2.25)),
+    'cm9': dict(predict=dict(cm_per_mb=9.0)),
+    'hl50k': dict(predict=dict(interference_half_life=50_000)),
+    'hl250k': dict(predict=dict(interference_half_life=250_000)),
+    'bg_toggle': dict(toggle_bg=True),
+    'nonorm': dict(clean_extra='--no-normalise-bins'),
+    'dbl': dict(sim='doublets', predict_extra='--no-stats'),   # snco stats fail on doublets (no ground truth)
+}
+SWEEP_RUNS = [r for r in RUNS if r not in ('base', 'dbl') and not r.startswith('depth')]
+SWEEP_DATASETS = ['col0xler6495A_atac', 'col0xler8024_atac1', 'col0xler8024_rna1', 'col0xler_takara_lib1']
+DEPTH_DATASETS = [d for d in DATASETS if d != 'diversity_panel']
+DOUBLET_DATASETS = [d for d in DATASETS if d != 'diversity_panel']
+
+wildcard_constraints:
+    dataset='|'.join(map(re.escape, DATASETS)),
+    run='|'.join(map(re.escape, RUNS)),
+    sim='singlets|doublets',
+
+
+def targets():
+    t = [(d, 'base') for d in DATASETS]
+    t += [(d, r) for d in SWEEP_DATASETS for r in SWEEP_RUNS]
+    t += [(d, 'dbl') for d in DOUBLET_DATASETS]
+    return [f'eval/{d}.{r}.{kind}.tsv.gz' for d, r in t for kind in ('cb', 'co')]
+
+
+def depth_targets(wc):
+    """Depth runs with enough barcodes (counts from the sim_depths checkpoint)."""
+    out = []
+    for d in DEPTH_DATASETS:
+        with open(checkpoints.sim_depths.get(dataset=d).output[0]) as fh:
+            counts = [float(line.split('\t')[1]) for line in fh.readlines()[1:]]
+        for n in DEPTHS:
+            if sum(c >= n for c in counts) >= MIN_BARCODES_AT_DEPTH:
+                out += [f'eval/{d}.depth{n}.{kind}.tsv.gz' for kind in ('cb', 'co')]
+    return out
+
+
+rule all:
+    input: targets(), depth_targets
+
+
+rule hq_templates:
+    input:
+        markers=lambda wc: ancient(f"{DATASETS[wc.dataset]['prefix']}.markers_init.json"),
+        pred=lambda wc: ancient(f"{DATASETS[wc.dataset]['prefix']}.pred.json"),
+    output: 'templates/{dataset}.markers_init.json'
+    params:
+        regex=lambda wc: f"--cb-regex '{DATASETS[wc.dataset]['cb_regex']}'" if DATASETS[wc.dataset].get('cb_regex') else '',
+    conda: 'snco'
+    resources: mem_mb=100_000
+    shell:
+        'python scripts/hq_templates.py {input.markers} {input.pred} -o {output} '
+        '--max-artefact-prob {TEMPLATE_MAX_ARTEFACT_PROB} {params.regex}'
+
+
+rule simulate:
+    input:
+        markers='templates/{dataset}.markers_init.json',
+        ground_truth=ancient(GROUND_TRUTH),
+    output: 'sim/{dataset}/{sim}.markers_init.json'
+    params:
+        n_doublets=lambda wc: SIM['doublet_fraction'] if wc.sim == 'doublets' else 0,
+        nsim=lambda wc: DATASETS[wc.dataset].get('nsim_per_sample', SIM['nsim_per_sample']),
+    conda: 'snco'
+    resources: mem_mb=150_000
+    shell:
+        'snco sim --n-doublets {params.n_doublets} --nsim-per-sample {params.nsim} '
+        '--min-markers-per-cb {SIM[min_markers]} -r {SIM[seed]} '
+        '-g {input.ground_truth} -o {output} {input.markers}'
+
+
+checkpoint sim_depths:
+    input: 'sim/{dataset}/singlets.markers_init.json'
+    output: 'sim/{dataset}/singlets.depths.tsv'
+    conda: 'snco'
+    resources: mem_mb=100_000
+    shell: 'python scripts/count_markers.py {input} -o {output}'
+
+
+def sim_input(wc):
+    return f"sim/{wc.dataset}/{RUNS[wc.run].get('sim', 'singlets')}.markers_init.json"
+
+
+def run_markers(wc):
+    spec = RUNS[wc.run]
+    if spec.get('depth') or spec.get('rebin'):
+        return f'sim/{wc.dataset}/{wc.run}.transformed.markers_init.json'
+    return sim_input(wc)
+
+
+def run_bin_size(wc):
+    return BIN_SIZE * RUNS[wc.run].get('rebin', 1)
+
+
+rule transform:
+    input: sim_input
+    output: 'sim/{dataset}/{run}.transformed.markers_init.json'
+    params:
+        args=lambda wc: ' '.join(
+            ([f"--depth {RUNS[wc.run]['depth']}"] if RUNS[wc.run].get('depth') else []) +
+            ([f"--rebin {RUNS[wc.run]['rebin']}"] if RUNS[wc.run].get('rebin') else [])
+        ),
+    conda: 'snco'
+    resources: mem_mb=100_000
+    shell: 'python scripts/transform_markers.py {input} -o {output} {params.args}'
+
+
+def clean_args(wc):
+    ds, spec = DATASETS[wc.dataset], RUNS[wc.run]
+    bg = ds['clean_bg'] != bool(spec.get('toggle_bg'))
+    args = ['--clean-bg' if bg else '--no-clean-bg', f'-N {run_bin_size(wc)}']
+    for extra in (ds.get('clean_extra'), spec.get('clean_extra')):
+        if extra:
+            args.append(extra)
+    return ' '.join(args)
+
+
+rule clean:
+    input: run_markers
+    output: 'sim/{dataset}/{run}.markers_filt.json'
+    params: args=clean_args
+    conda: 'snco'
+    resources: mem_mb=150_000
+    shell: 'snco clean --max-frac-bg 0.5 {params.args} -o {output} {input}'
+
+
+def predict_args(wc):
+    p = {**PREDICT, **RUNS[wc.run].get('predict', {})}
+    return (f"-N {run_bin_size(wc)} -R {p['segment_size']} -t {p['terminal_segment_size']} "
+            f"-C {p['cm_per_mb']} -h {p['interference_half_life']} {RUNS[wc.run].get('predict_extra', '')}")
+
+
+rule predict:
+    input: 'sim/{dataset}/{run}.markers_filt.json'
+    output: 'sim/{dataset}/{run}.pred.json'
+    params: args=predict_args
+    conda: 'snco'
+    threads: 48
+    resources:
+        mem_mb=150_000,
+        runtime="12h"
+    shell: 'snco predict -p {threads} --batch-size 128 {params.args} {PREDICT_EXTRA} -o {output} {input}'
+
+
+rule evaluate:
+    input:
+        pred='sim/{dataset}/{run}.pred.json',
+        gt=sim_input,
+        run_markers=run_markers,
+    output:
+        cb='eval/{dataset}.{run}.cb.tsv.gz',
+        co='eval/{dataset}.{run}.co.tsv.gz',
+    conda: 'snco'
+    resources: mem_mb=100_000
+    shell:
+        'python scripts/evaluate_sim.py {input.pred} --gt-markers {input.gt} --run-markers {input.run_markers} '
+        '--dataset {wildcards.dataset} --run {wildcards.run} -o eval/{wildcards.dataset}.{wildcards.run}'
